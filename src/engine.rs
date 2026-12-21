@@ -147,6 +147,8 @@ pub enum EngineError {
     /// The `new_device_otp` sent with the last attempt was wrong or expired;
     /// the server has emailed a fresh code.
     InvalidNewDeviceOtp,
+    TemporaryNetwork,
+    TemporarySync,
     Failure(String),
 }
 
@@ -156,6 +158,8 @@ impl EngineError {
     /// Swift client (`BitwardenService.ClientError.helperError`).
     pub fn code(&self) -> Option<&'static str> {
         match self {
+            EngineError::TemporaryNetwork => Some("temporaryNetwork"),
+            EngineError::TemporarySync => Some("temporarySync"),
             EngineError::TwoFactorRequired => Some("twoFactorRequired"),
             EngineError::NewDeviceVerificationRequired => Some("newDeviceVerificationRequired"),
             EngineError::InvalidNewDeviceOtp => Some("invalidNewDeviceOtp"),
@@ -179,6 +183,8 @@ impl fmt::Display for EngineError {
             EngineError::InvalidNewDeviceOtp => {
                 write!(f, "That verification code is invalid or has expired.")
             }
+            EngineError::TemporaryNetwork => write!(f, "Temporary connection failure"),
+            EngineError::TemporarySync => write!(f, "Temporary vault sync failure"),
             EngineError::Failure(m) => write!(f, "{m}"),
         }
     }

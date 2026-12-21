@@ -14,9 +14,9 @@ use std::io::Read;
 use std::sync::{Arc, Mutex, Once};
 
 use bitwarden_core::auth::login::{
-    LoginError, PasswordLoginRequest, TwoFactorProvider, TwoFactorRequest,
+    LoginError, PreloginError, PasswordLoginRequest, TwoFactorProvider, TwoFactorRequest,
 };
-use bitwarden_core::{init_host_platform_info, ClientSettings, DeviceType, HostPlatformInfo};
+use bitwarden_core::{init_host_platform_info, ApiError, ClientSettings, DeviceType, HostPlatformInfo};
 use bitwarden_pm::PasswordManagerClient;
 use bitwarden_sync::{SyncClientExt, SyncRequest};
 use bitwarden_vault::{
@@ -269,11 +269,27 @@ async fn perform_login(
     }
     let remember_token = result.two_factor_token;
 
-    // Pull the vault down and decrypt it now so lookups have data.
-    let ciphers = sync_and_decrypt(&client)
-        .await
-        .map_err(|e| EngineError::Failure(format!("Login succeeded but sync failed: {e}")))?;
+    // Retry only sync on the authenticated SDK client, preserving its token
+    // handler. Never replay a password or one-time code after a sync failure.
+    let ciphers = match sync_and_decrypt(&client).await {
+        Err(EngineError::TemporarySync) => {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            sync_and_decrypt(&client).await?
+        }
+        result => result?,
+    };
     Ok((client, ciphers, remember_token))
+}
+
+// Never classify failures by inspecting server text. A rate limit, challenge
+// or authorization failure must not trigger another password submission.
+fn temporary(error: &ApiError) -> bool {
+    match error {
+        ApiError::Reqwest(e) => e.is_connect() || e.is_timeout(),
+        ApiError::ReqwestMiddleware(e) => e.is_connect() || e.is_timeout(),
+        ApiError::ResponseContent { status, .. } => matches!(status.as_u16(), 408 | 502..=504),
+        _ => false,
+    }
 }
 
 /// Translates the SDK's login failures into the engine's own errors. Only the
@@ -281,6 +297,8 @@ async fn perform_login(
 /// keeps the SDK's message, which the sign-in sheet shows verbatim.
 fn login_error(error: LoginError) -> EngineError {
     match error {
+        LoginError::Api(ref e) | LoginError::Prelogin(PreloginError::Api(ref e))
+            if temporary(e) => EngineError::TemporaryNetwork,
         LoginError::NewDeviceVerificationRequired => EngineError::NewDeviceVerificationRequired,
         LoginError::InvalidNewDeviceOtp => EngineError::InvalidNewDeviceOtp,
         other => EngineError::Failure(other.to_string()),
@@ -308,7 +326,10 @@ async fn sync_and_decrypt(client: &PasswordManagerClient) -> Result<Vec<CipherVi
             exclude_subdomains: None,
         })
         .await
-        .map_err(|e| EngineError::Failure(e.to_string()))?;
+        .map_err(|e| match e {
+            bitwarden_sync::SyncError::Api(ref api) if temporary(api) => EngineError::TemporarySync,
+            _ => EngineError::Failure(e.to_string()),
+        })?;
 
     let ciphers_client = client.0.vault().ciphers();
     let mut ciphers = Vec::new();
@@ -854,6 +875,10 @@ impl Engine for SdkEngine {
             let mut inner = self.lock_inner();
             inner.timeout = TimeoutKind::parse(timeout);
             inner.action = TimeoutAction::parse(action);
+            // An empty helper after a failed restore cannot revoke the app's session.
+            if inner.email.is_none() {
+                return;
+            }
             // Bring the persisted restart behavior in line with the new policy.
             inner.persist_record()
         };
@@ -894,14 +919,7 @@ impl Engine for SdkEngine {
             return Ok(VaultStatus::Locked);
         };
 
-        // Stored password → silent re-login into the unlocked state, replaying
-        // the remember token for 2FA accounts. A failure (password changed,
-        // revoked, remember token expired) propagates so the app drops its
-        // now-stale Keychain record. Deliberately no persist emission — the
-        // app already holds exactly this record.
-        // No code to offer here — a restore runs before any UI exists. If the
-        // server has forgotten this device the error propagates and the app
-        // drops its stale record, sending the user back through sign-in.
+        // A challenge must be handled by the app. Never request a code silently.
         let (client, ciphers, remember_token) = self.rt.block_on(perform_login(
             email,
             password,
@@ -916,12 +934,18 @@ impl Engine for SdkEngine {
         inner.email = Some(email.to_string());
         inner.ciphers = ciphers;
         inner.master_password = Some(password.to_string());
+        let rotated = remember_token.is_some() && remember_token != token;
         inner.two_factor_token = remember_token.or(token);
         inner.identity_url = identity;
         inner.api_url = api;
         inner.locked = false;
         inner.timeout = timeout_kind;
         inner.action = action_kind;
+        if rotated {
+            let record = inner.persist_record();
+            drop(inner);
+            self.emit_persist(record);
+        }
         Ok(VaultStatus::Unlocked)
     }
 
@@ -1002,6 +1026,38 @@ impl Engine for SdkEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_only_transient_http_errors() {
+        for status in [400u16, 401, 403, 408, 429, 502, 503, 504] {
+            let error = ApiError::ResponseContent {
+                status: status.try_into().unwrap(),
+                message: "untrusted".into(),
+            };
+            let retry = matches!(status, 408 | 502..=504);
+            assert_eq!(temporary(&error), retry);
+            assert_eq!(login_error(LoginError::Api(error)).code() == Some("temporaryNetwork"), retry);
+        }
+    }
+
+    #[test]
+    fn policy_on_empty_helper_does_not_forget_session() {
+        let engine = SdkEngine::new();
+        engine.set_persist_sink(Box::new(|_| panic!("unexpected persistence")));
+        engine.set_timeout("never", "lock");
+    }
+
+    #[test]
+    fn locked_restore_does_not_expose_vault_or_retain_password() {
+        let engine = SdkEngine::new();
+        let status = engine.restore(
+            "fixture@example.invalid", None, None, None, None, "never", "lock",
+        ).unwrap();
+        assert_eq!(status.wire(), "locked");
+        let record = engine.lock_inner().persist_record().unwrap();
+        assert!(record.master_password.is_none());
+        assert!(record.two_factor_token.is_none());
+    }
 
     fn uri(u: &str, m: Option<UriMatchType>) -> LoginUriView {
         LoginUriView {
