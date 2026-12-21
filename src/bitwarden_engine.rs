@@ -301,6 +301,12 @@ fn login_error(error: LoginError) -> EngineError {
             if temporary(e) => EngineError::TemporaryNetwork,
         LoginError::NewDeviceVerificationRequired => EngineError::NewDeviceVerificationRequired,
         LoginError::InvalidNewDeviceOtp => EngineError::InvalidNewDeviceOtp,
+        // The SDK extracts two-factor and device challenges before IdentityFail.
+        // Only a structured refusal of the password grant invalidates replay.
+        // HTTP status, sync errors and free-form messages are insufficient.
+        LoginError::IdentityFail(ref response) if response.error == "invalid_grant" => {
+            EngineError::CredentialsRejected
+        }
         other => EngineError::Failure(other.to_string()),
     }
 }
@@ -900,6 +906,17 @@ impl Engine for SdkEngine {
         let token = two_factor_token.filter(|t| !t.is_empty()).map(str::to_string);
         let timeout_kind = TimeoutKind::parse(timeout);
         let action_kind = TimeoutAction::parse(action);
+
+        // Defend against an older client passing a record from a weaker policy.
+        let master_password = if timeout_kind == TimeoutKind::OnBrowserRestart {
+            if action_kind == TimeoutAction::LogOut {
+                self.logout()?;
+                return Ok(VaultStatus::LoggedOut);
+            }
+            None
+        } else {
+            master_password
+        };
 
         // No stored password → locked-restore: identity known, vault sealed;
         // the user unlocks with their master password. The remember token is
